@@ -1,4 +1,4 @@
-"""Phase 1 entrypoint: ingest PDF, TXT, and DOCX documents into local Qdrant."""
+"""Phase 1 & 2 entrypoint: ingest documents and query Personal Intelligence RAG locally."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from llama_index.core.schema import Document
 
 from src.database import DEFAULT_COLLECTION_NAME, DEFAULT_STORAGE_PATH, QdrantVectorStore
 from src.embeddings import LocalOllamaEmbedder
+from src.generation import LocalOllamaGenerator, RAGResponse
 from src.ingestion import (
     DEFAULT_CHUNK_OVERLAP,
     DEFAULT_CHUNK_SIZE,
@@ -19,6 +20,8 @@ from src.ingestion import (
     load_directory,
     load_document,
 )
+from src.retrieval import SemanticRetriever
+from src.retrieval.retriever import DEFAULT_TOP_K
 
 logging.basicConfig(
     level=logging.INFO,
@@ -108,14 +111,98 @@ def ingest_path(
     }
 
 
+def answer_question(
+    question: str,
+    storage_path: str | Path = DEFAULT_STORAGE_PATH,
+    collection_name: str = DEFAULT_COLLECTION_NAME,
+    top_k: int = DEFAULT_TOP_K,
+    score_threshold: float | None = None,
+    file_name: str | None = None,
+    embedder: LocalOllamaEmbedder | None = None,
+    generator: LocalOllamaGenerator | None = None,
+) -> RAGResponse:
+    """Run Phase 2 retrieval and grounded generation for a single question."""
+    ollama_embedder = embedder or LocalOllamaEmbedder()
+    ollama_generator = generator or LocalOllamaGenerator()
+
+    with SemanticRetriever(
+        embedder=ollama_embedder,
+        storage_path=storage_path,
+        collection_name=collection_name,
+        top_k=top_k,
+        score_threshold=score_threshold,
+    ) as retriever:
+        contexts = retriever.retrieve(query=question, file_name=file_name)
+
+    return ollama_generator.generate(query=question, contexts=contexts)
+
+
+def _print_response(response: RAGResponse) -> None:
+    """Pretty-print a RAGResponse and its cited sources."""
+    print(f"\nAnswer ({response.model}):\n{response.answer}")
+    if response.sources:
+        print("\nSources:")
+        for src in response.sources:
+            print(f"  [{src['index']}] {src['label']} (score: {src['score']:.4f})")
+    print()
+
+
+def run_interactive_chat(
+    storage_path: str | Path = DEFAULT_STORAGE_PATH,
+    collection_name: str = DEFAULT_COLLECTION_NAME,
+    top_k: int = DEFAULT_TOP_K,
+    score_threshold: float | None = None,
+    file_name: str | None = None,
+    chat_model: str | None = None,
+) -> None:
+    """Start an interactive terminal Q&A loop over indexed documents."""
+    embedder = LocalOllamaEmbedder()
+    generator = LocalOllamaGenerator(model_name=chat_model)
+
+    print("Personal Intelligence RAG — Interactive Chat (type 'exit' or 'quit' to stop)")
+    with SemanticRetriever(
+        embedder=embedder,
+        storage_path=storage_path,
+        collection_name=collection_name,
+        top_k=top_k,
+        score_threshold=score_threshold,
+    ) as retriever:
+        while True:
+            try:
+                question = input("\nQuestion: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\nExiting.")
+                break
+
+            if not question:
+                continue
+            if question.lower() in {"exit", "quit", "q"}:
+                print("Goodbye!")
+                break
+
+            contexts = retriever.retrieve(query=question, file_name=file_name)
+            response = generator.generate(query=question, contexts=contexts)
+            _print_response(response)
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Ingest PDF, TXT, and DOCX documents into local Qdrant storage."
+        description="Ingest documents into local Qdrant storage and ask grounded questions."
     )
     parser.add_argument(
         "--input",
-        default="data/documents",
-        help="Path to a document file or directory (default: data/documents).",
+        default=None,
+        help="Path to a document file or directory to ingest (default: data/documents when not querying).",
+    )
+    parser.add_argument(
+        "--query",
+        default=None,
+        help="Ask a single question against the indexed knowledge base.",
+    )
+    parser.add_argument(
+        "--chat",
+        action="store_true",
+        help="Start an interactive Q&A session against the indexed knowledge base.",
     )
     parser.add_argument(
         "--storage",
@@ -139,16 +226,63 @@ def _parse_args() -> argparse.Namespace:
         default=DEFAULT_CHUNK_OVERLAP,
         help=f"SentenceSplitter chunk overlap (default: {DEFAULT_CHUNK_OVERLAP}).",
     )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=DEFAULT_TOP_K,
+        help=f"Number of chunks to retrieve per query (default: {DEFAULT_TOP_K}).",
+    )
+    parser.add_argument(
+        "--score-threshold",
+        type=float,
+        default=None,
+        help="Minimum cosine similarity score for retrieved chunks.",
+    )
+    parser.add_argument(
+        "--file",
+        default=None,
+        help="Optional file_name filter for retrieval (e.g., notes.pdf).",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Ollama chat model override (default: CHAT_MODEL in .env or qwen2.5:3b-instruct).",
+    )
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = _parse_args()
-    summary = ingest_path(
-        input_path=args.input,
-        storage_path=args.storage,
-        collection_name=args.collection,
-        chunk_size=args.chunk_size,
-        chunk_overlap=args.chunk_overlap,
-    )
-    logger.info("Ingestion complete: %s", summary)
+
+    should_ingest = args.input is not None or (args.query is None and not args.chat)
+    if should_ingest:
+        summary = ingest_path(
+            input_path=args.input or "data/documents",
+            storage_path=args.storage,
+            collection_name=args.collection,
+            chunk_size=args.chunk_size,
+            chunk_overlap=args.chunk_overlap,
+        )
+        logger.info("Ingestion complete: %s", summary)
+
+    if args.query:
+        generator = LocalOllamaGenerator(model_name=args.model)
+        response = answer_question(
+            question=args.query,
+            storage_path=args.storage,
+            collection_name=args.collection,
+            top_k=args.top_k,
+            score_threshold=args.score_threshold,
+            file_name=args.file,
+            generator=generator,
+        )
+        _print_response(response)
+    elif args.chat:
+        run_interactive_chat(
+            storage_path=args.storage,
+            collection_name=args.collection,
+            top_k=args.top_k,
+            score_threshold=args.score_threshold,
+            file_name=args.file,
+            chat_model=args.model,
+        )

@@ -177,6 +177,49 @@ class QdrantVectorStore:
         result = self.client.count(collection_name=self.collection_name, exact=True)
         return int(result.count)
 
+    def search(
+        self,
+        query_vector: Sequence[float],
+        top_k: int = 5,
+        score_threshold: float | None = None,
+        file_name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Run cosine similarity search against stored chunks in Qdrant."""
+        if top_k <= 0:
+            raise ValueError("top_k must be a positive integer.")
+        if not self.collection_exists():
+            return []
+
+        query_filter = None
+        if file_name:
+            query_filter = Filter(
+                must=[FieldCondition(key="file_name", match=MatchValue(value=file_name))]
+            )
+
+        response = self.client.query_points(
+            collection_name=self.collection_name,
+            query=list(query_vector),
+            query_filter=query_filter,
+            limit=top_k,
+            score_threshold=score_threshold,
+            with_payload=True,
+            with_vectors=False,
+        )
+
+        results: list[dict[str, Any]] = []
+        for point in response.points:
+            payload = dict(point.payload or {})
+            text = str(payload.pop("text", ""))
+            results.append(
+                {
+                    "id": str(point.id),
+                    "score": float(point.score),
+                    "text": text,
+                    "metadata": payload,
+                }
+            )
+        return results
+
     def get_all_points(self, limit: int = 1000, with_vectors: bool = True) -> list[Any]:
         """Return stored points (payload + optional vectors) for verification."""
         if not self.collection_exists():
