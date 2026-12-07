@@ -1,4 +1,4 @@
-"""Generate grounded answers from retrieved context using a local Ollama LLM."""
+"""Shared RAG prompt/citation helpers and local Ollama answer generation."""
 
 from __future__ import annotations
 
@@ -17,14 +17,19 @@ DEFAULT_OLLAMA_URL = "http://localhost:11434"
 SYSTEM_PROMPT = (
     "You are a helpful personal knowledge assistant. "
     "Answer the user's question using ONLY the provided context snippets. "
-    "Cite supporting sources inline using their bracketed number, such as [1] or [2]. "
-    "If the provided context does not contain enough information to answer, "
-    "state clearly that the indexed documents do not contain that information."
+    "You MUST include inline citations referencing the bracketed snippet numbers, "
+    "such as [1] or [2], for every claim supported by the context. "
+    "If the provided context does not contain enough information to answer the question, "
+    "clearly state that the indexed documents do not contain enough information."
 )
 
 
 class GenerationError(RuntimeError):
-    """Raised when local LLM generation via Ollama fails."""
+    """Raised when LLM answer generation fails."""
+
+
+class RateLimitError(GenerationError):
+    """Raised when an LLM API provider rejects a request due to rate/quota limits."""
 
 
 @dataclass(slots=True)
@@ -59,6 +64,67 @@ def _format_source_label(metadata: dict[str, Any]) -> str:
     return file_name
 
 
+def prepare_rag_prompt(
+    query: str,
+    contexts: Sequence[Any],
+) -> tuple[str, list[dict[str, Any]], str | None]:
+    """Build formatted context prompt and source metadata from retrieved chunks.
+
+    Returns (cleaned_query, sources, user_prompt). When no usable context text
+    is present, user_prompt is None so callers can return an empty-context fallback.
+    """
+    cleaned_query = query.strip()
+    if not cleaned_query:
+        raise ValueError("Query must be a non-empty string.")
+
+    formatted_blocks: list[str] = []
+    sources: list[dict[str, Any]] = []
+
+    for item in contexts:
+        text, score, metadata = _extract_context_fields(item)
+        if not text:
+            continue
+
+        index = len(sources) + 1
+        label = _format_source_label(metadata)
+        formatted_blocks.append(f"[{index}] Source: {label}\n{text}")
+        sources.append(
+            {
+                "index": index,
+                "label": label,
+                "score": score,
+                "file_name": metadata.get("file_name"),
+                "page_number": metadata.get("page_number"),
+                "chunk_index": metadata.get("chunk_index"),
+                "text": text,
+            }
+        )
+
+    if not formatted_blocks:
+        return cleaned_query, [], None
+
+    context_section = "\n\n".join(formatted_blocks)
+    user_prompt = (
+        f"Context:\n{context_section}\n\n"
+        f"Question: {cleaned_query}\n\n"
+        "Answer concisely using only the context above and cite sources with [1], [2], etc.:"
+    )
+    return cleaned_query, sources, user_prompt
+
+
+def no_context_response(query: str, model_name: str) -> RAGResponse:
+    """Return a consistent fallback RAGResponse when no relevant context exists."""
+    return RAGResponse(
+        query=query,
+        answer=(
+            "I could not find relevant information in your indexed documents "
+            "to answer that question."
+        ),
+        sources=[],
+        model=model_name,
+    )
+
+
 class LocalOllamaGenerator:
     """Generates grounded responses locally using Ollama's chat API."""
 
@@ -75,50 +141,9 @@ class LocalOllamaGenerator:
 
     def generate(self, query: str, contexts: Sequence[Any]) -> RAGResponse:
         """Generate a grounded answer from retrieved contexts."""
-        cleaned_query = query.strip()
-        if not cleaned_query:
-            raise ValueError("Query must be a non-empty string.")
-
-        formatted_blocks: list[str] = []
-        sources: list[dict[str, Any]] = []
-
-        for item in contexts:
-            text, score, metadata = _extract_context_fields(item)
-            if not text:
-                continue
-
-            index = len(sources) + 1
-            label = _format_source_label(metadata)
-            formatted_blocks.append(f"[{index}] Source: {label}\n{text}")
-            sources.append(
-                {
-                    "index": index,
-                    "label": label,
-                    "score": score,
-                    "file_name": metadata.get("file_name"),
-                    "page_number": metadata.get("page_number"),
-                    "chunk_index": metadata.get("chunk_index"),
-                    "text": text,
-                }
-            )
-
-        if not formatted_blocks:
-            return RAGResponse(
-                query=cleaned_query,
-                answer=(
-                    "I could not find relevant information in your indexed documents "
-                    "to answer that question."
-                ),
-                sources=[],
-                model=self.model_name,
-            )
-
-        context_section = "\n\n".join(formatted_blocks)
-        user_prompt = (
-            f"Context:\n{context_section}\n\n"
-            f"Question: {cleaned_query}\n\n"
-            "Answer concisely and cite sources with [1], [2], etc.:"
-        )
+        cleaned_query, sources, user_prompt = prepare_rag_prompt(query, contexts)
+        if user_prompt is None:
+            return no_context_response(cleaned_query, self.model_name)
 
         try:
             result = self._client.chat(
@@ -136,6 +161,11 @@ class LocalOllamaGenerator:
                 f"at '{self.base_url}'. Ensure Ollama is running and the model is pulled "
                 f"(`ollama pull {self.model_name}`). Original error: {exc}"
             ) from exc
+
+        if not answer_text:
+            raise GenerationError(
+                f"Ollama model '{self.model_name}' returned an empty response."
+            )
 
         return RAGResponse(
             query=cleaned_query,

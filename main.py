@@ -1,17 +1,26 @@
-"""Phase 1 & 2 entrypoint: ingest documents and query Personal Intelligence RAG locally."""
+"""Phase 1-5 entrypoint: ingest documents locally, retrieve (semantic/hybrid/rerank), and answer."""
 
 from __future__ import annotations
 
 import argparse
 import logging
+import os
 from collections import defaultdict
 from pathlib import Path
+from typing import Sequence
 
 from llama_index.core.schema import Document
 
 from src.database import DEFAULT_COLLECTION_NAME, DEFAULT_STORAGE_PATH, QdrantVectorStore
 from src.embeddings import LocalOllamaEmbedder
-from src.generation import LocalOllamaGenerator, RAGResponse
+from src.generation import (
+    SUPPORTED_PROVIDERS,
+    AnswerGenerator,
+    GenerationError,
+    LocalOllamaGenerator,
+    RAGResponse,
+    create_generator,
+)
 from src.ingestion import (
     DEFAULT_CHUNK_OVERLAP,
     DEFAULT_CHUNK_SIZE,
@@ -20,8 +29,19 @@ from src.ingestion import (
     load_directory,
     load_document,
 )
-from src.retrieval import SemanticRetriever
-from src.retrieval.retriever import DEFAULT_TOP_K
+from src.retrieval import (
+    DEFAULT_DENSE_TOP_K,
+    DEFAULT_RERANKER_MODEL,
+    DEFAULT_RRF_K,
+    DEFAULT_SPARSE_TOP_K,
+    DEFAULT_TOP_K,
+    STRATEGY_HYBRID_RERANK,
+    SUPPORTED_RETRIEVAL_STRATEGIES,
+    BaseReranker,
+    RetrievalConfig,
+    RetrievalPipeline,
+    RetrievedChunk,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -111,6 +131,50 @@ def ingest_path(
     }
 
 
+def _generate_with_optional_fallback(
+    question: str,
+    contexts: Sequence[RetrievedChunk],
+    generator: AnswerGenerator,
+    fallback_to_ollama: bool = False,
+) -> RAGResponse:
+    """Run primary generation, optionally falling back to LocalOllamaGenerator."""
+    try:
+        return generator.generate(query=question, contexts=contexts)
+    except GenerationError as exc:
+        if not fallback_to_ollama or isinstance(generator, LocalOllamaGenerator):
+            raise
+        logger.warning(
+            "Primary generator '%s' failed (%s). Falling back to LocalOllamaGenerator.",
+            generator.model_name,
+            exc,
+        )
+        return LocalOllamaGenerator().generate(query=question, contexts=contexts)
+
+
+def _build_retrieval_config(
+    retrieval_strategy: str | None = None,
+    top_k: int = DEFAULT_TOP_K,
+    dense_top_k: int = DEFAULT_DENSE_TOP_K,
+    sparse_top_k: int = DEFAULT_SPARSE_TOP_K,
+    rrf_k: int = DEFAULT_RRF_K,
+    score_threshold: float | None = None,
+    rerank_threshold: float | None = None,
+    reranker_model: str | None = None,
+    fallback_to_semantic: bool = True,
+) -> RetrievalConfig:
+    return RetrievalConfig(
+        strategy=retrieval_strategy or os.getenv("RETRIEVAL_STRATEGY", STRATEGY_HYBRID_RERANK),
+        top_k=top_k,
+        dense_top_k=dense_top_k,
+        sparse_top_k=sparse_top_k,
+        rrf_k=rrf_k,
+        score_threshold=score_threshold,
+        rerank_threshold=rerank_threshold,
+        reranker_model=reranker_model or os.getenv("RERANKER_MODEL", DEFAULT_RERANKER_MODEL),
+        fallback_to_semantic=fallback_to_semantic,
+    )
+
+
 def answer_question(
     question: str,
     storage_path: str | Path = DEFAULT_STORAGE_PATH,
@@ -119,22 +183,48 @@ def answer_question(
     score_threshold: float | None = None,
     file_name: str | None = None,
     embedder: LocalOllamaEmbedder | None = None,
-    generator: LocalOllamaGenerator | None = None,
+    generator: AnswerGenerator | None = None,
+    provider: str | None = None,
+    model_name: str | None = None,
+    fallback_to_ollama: bool = False,
+    retrieval_config: RetrievalConfig | None = None,
+    retrieval_strategy: str | None = None,
+    dense_top_k: int = DEFAULT_DENSE_TOP_K,
+    sparse_top_k: int = DEFAULT_SPARSE_TOP_K,
+    rrf_k: int = DEFAULT_RRF_K,
+    rerank_threshold: float | None = None,
+    reranker_model: str | None = None,
+    reranker: BaseReranker | None = None,
 ) -> RAGResponse:
-    """Run Phase 2 retrieval and grounded generation for a single question."""
+    """Run configurable retrieval and grounded generation for a single question."""
     ollama_embedder = embedder or LocalOllamaEmbedder()
-    ollama_generator = generator or LocalOllamaGenerator()
+    active_generator = generator or create_generator(provider=provider, model_name=model_name)
+    config = retrieval_config or _build_retrieval_config(
+        retrieval_strategy=retrieval_strategy,
+        top_k=top_k,
+        dense_top_k=dense_top_k,
+        sparse_top_k=sparse_top_k,
+        rrf_k=rrf_k,
+        score_threshold=score_threshold,
+        rerank_threshold=rerank_threshold,
+        reranker_model=reranker_model,
+    )
 
-    with SemanticRetriever(
+    with RetrievalPipeline(
+        config=config,
         embedder=ollama_embedder,
+        reranker=reranker,
         storage_path=storage_path,
         collection_name=collection_name,
-        top_k=top_k,
-        score_threshold=score_threshold,
-    ) as retriever:
-        contexts = retriever.retrieve(query=question, file_name=file_name)
+    ) as pipeline:
+        contexts = pipeline.retrieve(query=question, file_name=file_name)
 
-    return ollama_generator.generate(query=question, contexts=contexts)
+    return _generate_with_optional_fallback(
+        question=question,
+        contexts=contexts,
+        generator=active_generator,
+        fallback_to_ollama=fallback_to_ollama,
+    )
 
 
 def _print_response(response: RAGResponse) -> None:
@@ -153,20 +243,41 @@ def run_interactive_chat(
     top_k: int = DEFAULT_TOP_K,
     score_threshold: float | None = None,
     file_name: str | None = None,
-    chat_model: str | None = None,
+    provider: str | None = None,
+    model_name: str | None = None,
+    fallback_to_ollama: bool = False,
+    retrieval_config: RetrievalConfig | None = None,
+    retrieval_strategy: str | None = None,
+    dense_top_k: int = DEFAULT_DENSE_TOP_K,
+    sparse_top_k: int = DEFAULT_SPARSE_TOP_K,
+    rrf_k: int = DEFAULT_RRF_K,
+    rerank_threshold: float | None = None,
+    reranker_model: str | None = None,
 ) -> None:
     """Start an interactive terminal Q&A loop over indexed documents."""
     embedder = LocalOllamaEmbedder()
-    generator = LocalOllamaGenerator(model_name=chat_model)
+    generator = create_generator(provider=provider, model_name=model_name)
+    config = retrieval_config or _build_retrieval_config(
+        retrieval_strategy=retrieval_strategy,
+        top_k=top_k,
+        dense_top_k=dense_top_k,
+        sparse_top_k=sparse_top_k,
+        rrf_k=rrf_k,
+        score_threshold=score_threshold,
+        rerank_threshold=rerank_threshold,
+        reranker_model=reranker_model,
+    )
 
-    print("Personal Intelligence RAG — Interactive Chat (type 'exit' or 'quit' to stop)")
-    with SemanticRetriever(
+    print(
+        f"Personal Intelligence RAG — Interactive Chat [{generator.model_name} | {config.strategy}] "
+        "(type 'exit' or 'quit' to stop)"
+    )
+    with RetrievalPipeline(
+        config=config,
         embedder=embedder,
         storage_path=storage_path,
         collection_name=collection_name,
-        top_k=top_k,
-        score_threshold=score_threshold,
-    ) as retriever:
+    ) as pipeline:
         while True:
             try:
                 question = input("\nQuestion: ").strip()
@@ -180,14 +291,19 @@ def run_interactive_chat(
                 print("Goodbye!")
                 break
 
-            contexts = retriever.retrieve(query=question, file_name=file_name)
-            response = generator.generate(query=question, contexts=contexts)
+            contexts = pipeline.retrieve(query=question, file_name=file_name)
+            response = _generate_with_optional_fallback(
+                question=question,
+                contexts=contexts,
+                generator=generator,
+                fallback_to_ollama=fallback_to_ollama,
+            )
             _print_response(response)
 
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Ingest documents into local Qdrant storage and ask grounded questions."
+        description="Ingest documents locally and answer grounded questions with Gemini or Ollama."
     )
     parser.add_argument(
         "--input",
@@ -227,16 +343,51 @@ def _parse_args() -> argparse.Namespace:
         help=f"SentenceSplitter chunk overlap (default: {DEFAULT_CHUNK_OVERLAP}).",
     )
     parser.add_argument(
+        "--retrieval",
+        choices=list(SUPPORTED_RETRIEVAL_STRATEGIES),
+        default=None,
+        help="Retrieval strategy: 'semantic', 'hybrid', or 'hybrid+rerank' (default from RETRIEVAL_STRATEGY or hybrid+rerank).",
+    )
+    parser.add_argument(
         "--top-k",
         type=int,
         default=DEFAULT_TOP_K,
-        help=f"Number of chunks to retrieve per query (default: {DEFAULT_TOP_K}).",
+        help=f"Final number of chunks returned after retrieval/reranking (default: {DEFAULT_TOP_K}).",
+    )
+    parser.add_argument(
+        "--dense-top-k",
+        type=int,
+        default=DEFAULT_DENSE_TOP_K,
+        help=f"Candidate count for dense Qdrant search in hybrid mode (default: {DEFAULT_DENSE_TOP_K}).",
+    )
+    parser.add_argument(
+        "--sparse-top-k",
+        type=int,
+        default=DEFAULT_SPARSE_TOP_K,
+        help=f"Candidate count for sparse BM25 search in hybrid mode (default: {DEFAULT_SPARSE_TOP_K}).",
+    )
+    parser.add_argument(
+        "--rrf-k",
+        type=int,
+        default=DEFAULT_RRF_K,
+        help=f"Reciprocal Rank Fusion constant k (default: {DEFAULT_RRF_K}).",
     )
     parser.add_argument(
         "--score-threshold",
         type=float,
         default=None,
-        help="Minimum cosine similarity score for retrieved chunks.",
+        help="Minimum cosine similarity score for dense retrieval.",
+    )
+    parser.add_argument(
+        "--rerank-threshold",
+        type=float,
+        default=None,
+        help="Minimum cross-encoder relevance score for reranked chunks.",
+    )
+    parser.add_argument(
+        "--reranker-model",
+        default=None,
+        help=f"Cross-encoder model override (default: {DEFAULT_RERANKER_MODEL}).",
     )
     parser.add_argument(
         "--file",
@@ -244,9 +395,20 @@ def _parse_args() -> argparse.Namespace:
         help="Optional file_name filter for retrieval (e.g., notes.pdf).",
     )
     parser.add_argument(
+        "--provider",
+        choices=list(SUPPORTED_PROVIDERS),
+        default=None,
+        help="Generation provider: 'gemini' (primary) or 'ollama' (local fallback).",
+    )
+    parser.add_argument(
         "--model",
         default=None,
-        help="Ollama chat model override (default: CHAT_MODEL in .env or qwen2.5:3b-instruct).",
+        help="Model override for the selected provider (e.g., gemini-2.5-flash or qwen2.5:3b-instruct).",
+    )
+    parser.add_argument(
+        "--fallback",
+        action="store_true",
+        help="Automatically fall back to LocalOllamaGenerator if Gemini generation fails.",
     )
     return parser.parse_args()
 
@@ -266,7 +428,6 @@ if __name__ == "__main__":
         logger.info("Ingestion complete: %s", summary)
 
     if args.query:
-        generator = LocalOllamaGenerator(model_name=args.model)
         response = answer_question(
             question=args.query,
             storage_path=args.storage,
@@ -274,7 +435,15 @@ if __name__ == "__main__":
             top_k=args.top_k,
             score_threshold=args.score_threshold,
             file_name=args.file,
-            generator=generator,
+            provider=args.provider,
+            model_name=args.model,
+            fallback_to_ollama=args.fallback,
+            retrieval_strategy=args.retrieval,
+            dense_top_k=args.dense_top_k,
+            sparse_top_k=args.sparse_top_k,
+            rrf_k=args.rrf_k,
+            rerank_threshold=args.rerank_threshold,
+            reranker_model=args.reranker_model,
         )
         _print_response(response)
     elif args.chat:
@@ -284,5 +453,13 @@ if __name__ == "__main__":
             top_k=args.top_k,
             score_threshold=args.score_threshold,
             file_name=args.file,
-            chat_model=args.model,
+            provider=args.provider,
+            model_name=args.model,
+            fallback_to_ollama=args.fallback,
+            retrieval_strategy=args.retrieval,
+            dense_top_k=args.dense_top_k,
+            sparse_top_k=args.sparse_top_k,
+            rrf_k=args.rrf_k,
+            rerank_threshold=args.rerank_threshold,
+            reranker_model=args.reranker_model,
         )

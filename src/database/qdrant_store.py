@@ -240,3 +240,40 @@ class QdrantVectorStore:
                 break
             offset = next_offset
         return all_points[:limit]
+
+    def get_all_chunks(self, file_name: str | None = None) -> list[dict[str, Any]]:
+        """Return all stored text chunks and metadata, optionally filtered by file_name."""
+        if not self.collection_exists():
+            return []
+
+        scroll_filter = None
+        if file_name:
+            scroll_filter = Filter(
+                must=[FieldCondition(key="file_name", match=MatchValue(value=file_name))]
+            )
+
+        chunks: list[dict[str, Any]] = []
+        offset = None
+        while True:
+            batch, next_offset = self.client.scroll(
+                collection_name=self.collection_name,
+                scroll_filter=scroll_filter,
+                limit=100,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            for point in batch:
+                payload = dict(point.payload or {})
+                text = str(payload.pop("text", ""))
+                chunks.append(
+                    {
+                        "id": str(point.id),
+                        "text": text,
+                        "metadata": payload,
+                    }
+                )
+            if next_offset is None:
+                break
+            offset = next_offset
+        return chunks

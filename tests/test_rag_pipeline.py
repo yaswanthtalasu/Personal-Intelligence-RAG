@@ -94,12 +94,13 @@ def test_end_to_end_retrieval_and_grounded_generation(tmp_path: Path) -> None:
         assert txt_only_hits[0].file_name == "notes.txt"
         assert "02:00 AM" in txt_only_hits[0].text
 
-    # Verify full Phase 2 RAG answer generation with citations.
+    # Verify full Phase 2 Ollama RAG answer generation with citations.
     response = answer_question(
         question="What is the internal deployment codename for Phase 2?",
         storage_path=qdrant_dir,
         collection_name=DEFAULT_COLLECTION_NAME,
         top_k=3,
+        provider="ollama",
     )
     assert "Aurora-Local-42" in response.answer
     assert len(response.sources) >= 1

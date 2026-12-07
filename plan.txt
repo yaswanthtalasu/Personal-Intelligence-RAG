@@ -1,0 +1,57 @@
+Phase 1 — Document Ingestion
+Completed
+PDF, TXT, DOCX extraction, chunking, embeddings and Qdrant storage.
+
+
+
+Phase 2 — Semantic RAG Pipeline
+Completed
+Vector search, metadata filtering, query embedding, local LLM generation and citations.
+
+
+
+Phase 3 — Gemini Integration
+Next
+Replace local Qwen as the primary answer generator with Gemini API. Keep Ollama for local embeddings and optionally retain Qwen as a fallback.
+
+
+
+Phase 4 — Hybrid Search
+
+Combine dense vector search with BM25 keyword search. Use Reciprocal Rank Fusion (RRF) to merge results.
+
+
+
+Phase 5 — Reranking
+
+Add a reranker to improve the relevance of retrieved chunks before sending them to the LLM.
+
+
+
+Phase 6 — Conversation Memory
+
+Maintain chat history, follow-up question understanding and conversational context.
+
+
+
+Phase 7 — Agentic RAG
+
+Add an agent workflow that can decide when to search documents, filter by source, retrieve more context and answer.
+
+
+
+Phase 8 — Evaluation
+
+Evaluate retrieval and answer quality using metrics such as Recall@K, MRR, faithfulness and answer relevance.
+
+
+
+Phase 9 — Streamlit UI
+
+Build a polished interface with document upload, chat, source citations, filtering and conversation history.
+
+
+
+Phase 10 — Production Improvements
+
+Logging, error handling, configuration, testing, security and deployment.
