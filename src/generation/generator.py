@@ -23,6 +23,11 @@ SYSTEM_PROMPT = (
     "clearly state that the indexed documents do not contain enough information."
 )
 
+MEMORY_GROUNDING_INSTRUCTION = (
+    " Conversation history is provided solely to help interpret follow-up "
+    "references and must NEVER be treated as verified document evidence or cited."
+)
+
 
 class GenerationError(RuntimeError):
     """Raised when LLM answer generation fails."""
@@ -40,6 +45,8 @@ class RAGResponse:
     answer: str
     sources: list[dict[str, Any]]
     model: str
+    conversation_id: str | None = None
+    rewritten_query: str | None = None
 
 
 def _extract_context_fields(item: Any) -> tuple[str, float, dict[str, Any]]:
@@ -64,9 +71,41 @@ def _format_source_label(metadata: dict[str, Any]) -> str:
     return file_name
 
 
+def _format_conversation_history(
+    conversation_history: str | Sequence[Any] | None,
+) -> str:
+    """Normalize conversation history into plain transcript text without importing memory."""
+    if conversation_history is None:
+        return ""
+    if isinstance(conversation_history, str):
+        return conversation_history.strip()
+
+    lines: list[str] = []
+    for item in conversation_history:
+        if isinstance(item, dict):
+            role = str(item.get("role", "user")).strip().lower()
+            content = str(item.get("content", "")).strip()
+        else:
+            role = str(getattr(item, "role", "user")).strip().lower()
+            content = str(getattr(item, "content", "")).strip()
+        if not content:
+            continue
+        speaker = "User" if role == "user" else "Assistant"
+        lines.append(f"{speaker}: {content}")
+    return "\n".join(lines).strip()
+
+
+def build_system_instruction(has_conversation_history: bool = False) -> str:
+    """Return the system instruction, adding memory-grounding rules when history is included."""
+    if not has_conversation_history:
+        return SYSTEM_PROMPT
+    return f"{SYSTEM_PROMPT}{MEMORY_GROUNDING_INSTRUCTION}"
+
+
 def prepare_rag_prompt(
     query: str,
     contexts: Sequence[Any],
+    conversation_history: str | Sequence[Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]], str | None]:
     """Build formatted context prompt and source metadata from retrieved chunks.
 
@@ -104,11 +143,23 @@ def prepare_rag_prompt(
         return cleaned_query, [], None
 
     context_section = "\n\n".join(formatted_blocks)
-    user_prompt = (
-        f"Context:\n{context_section}\n\n"
-        f"Question: {cleaned_query}\n\n"
-        "Answer concisely using only the context above and cite sources with [1], [2], etc.:"
-    )
+    history_text = _format_conversation_history(conversation_history)
+    if history_text:
+        user_prompt = (
+            "Conversation History (for understanding follow-up context ONLY; "
+            "NOT verified document evidence and MUST NOT be cited):\n"
+            f"{history_text}\n\n"
+            f"Context:\n{context_section}\n\n"
+            f"Question: {cleaned_query}\n\n"
+            "Answer concisely using only the Context above (never cite conversation history) "
+            "and cite sources with [1], [2], etc.:"
+        )
+    else:
+        user_prompt = (
+            f"Context:\n{context_section}\n\n"
+            f"Question: {cleaned_query}\n\n"
+            "Answer concisely using only the context above and cite sources with [1], [2], etc.:"
+        )
     return cleaned_query, sources, user_prompt
 
 
@@ -139,17 +190,30 @@ class LocalOllamaGenerator:
         self.temperature = temperature
         self._client = ollama.Client(host=self.base_url)
 
-    def generate(self, query: str, contexts: Sequence[Any]) -> RAGResponse:
+    def generate(
+        self,
+        query: str,
+        contexts: Sequence[Any],
+        conversation_history: str | Sequence[Any] | None = None,
+    ) -> RAGResponse:
         """Generate a grounded answer from retrieved contexts."""
-        cleaned_query, sources, user_prompt = prepare_rag_prompt(query, contexts)
+        cleaned_query, sources, user_prompt = prepare_rag_prompt(
+            query,
+            contexts,
+            conversation_history=conversation_history,
+        )
         if user_prompt is None:
             return no_context_response(cleaned_query, self.model_name)
+
+        system_instruction = build_system_instruction(
+            bool(_format_conversation_history(conversation_history))
+        )
 
         try:
             result = self._client.chat(
                 model=self.model_name,
                 messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "system", "content": system_instruction},
                     {"role": "user", "content": user_prompt},
                 ],
                 options={"temperature": self.temperature},

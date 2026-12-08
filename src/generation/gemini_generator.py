@@ -14,13 +14,15 @@ from src.generation.generator import (
     GenerationError,
     RAGResponse,
     RateLimitError,
+    _format_conversation_history,
+    build_system_instruction,
     no_context_response,
     prepare_rag_prompt,
 )
 
 load_dotenv()
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
 class GeminiGenerator:
@@ -51,14 +53,26 @@ class GeminiGenerator:
 
         self._client = genai.Client(api_key=resolved_key)
 
-    def generate(self, query: str, contexts: Sequence[Any]) -> RAGResponse:
-        """Send only retrieved text context and question to Gemini for grounded answering."""
-        cleaned_query, sources, user_prompt = prepare_rag_prompt(query, contexts)
+    def generate(
+        self,
+        query: str,
+        contexts: Sequence[Any],
+        conversation_history: str | Sequence[Any] | None = None,
+    ) -> RAGResponse:
+        """Send retrieved text context, optional chat history, and question to Gemini."""
+        cleaned_query, sources, user_prompt = prepare_rag_prompt(
+            query,
+            contexts,
+            conversation_history=conversation_history,
+        )
         if user_prompt is None:
             return no_context_response(cleaned_query, self.model_name)
 
+        system_instruction = build_system_instruction(
+            bool(_format_conversation_history(conversation_history))
+        )
         config = types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
+            system_instruction=system_instruction,
             temperature=self.temperature,
         )
 

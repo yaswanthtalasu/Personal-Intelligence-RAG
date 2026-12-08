@@ -28,7 +28,12 @@ class AnswerGenerator(Protocol):
 
     model_name: str
 
-    def generate(self, query: str, contexts: Sequence[object]) -> RAGResponse: ...
+    def generate(
+        self,
+        query: str,
+        contexts: Sequence[object],
+        conversation_history: str | Sequence[object] | None = None,
+    ) -> RAGResponse: ...
 
 
 def create_generator(

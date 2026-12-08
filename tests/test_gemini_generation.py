@@ -54,14 +54,14 @@ def test_gemini_generator_context_only_prompt_and_citations() -> None:
         text="Phase 3 uses codename Gemini-Primary-7 [2] with Qdrant Local Mode [1]."
     )
 
-    generator = GeminiGenerator(model_name="gemini-2.5-flash", client=mock_client)
+    generator = GeminiGenerator(model_name="gemini-3.5-flash-lite", client=mock_client)
     response = generator.generate(
         query="What is the deployment codename and storage engine?",
         contexts=_sample_chunks(),
     )
 
     assert isinstance(response, RAGResponse)
-    assert response.model == "gemini-2.5-flash"
+    assert response.model == "gemini-3.5-flash-lite"
     assert "[1]" in response.answer and "[2]" in response.answer
     assert len(response.sources) == 2
     assert response.sources[0]["label"] == "arch.pdf (page 1)"
@@ -69,7 +69,7 @@ def test_gemini_generator_context_only_prompt_and_citations() -> None:
 
     mock_client.models.generate_content.assert_called_once()
     call_kwargs = mock_client.models.generate_content.call_args.kwargs
-    assert call_kwargs["model"] == "gemini-2.5-flash"
+    assert call_kwargs["model"] == "gemini-3.5-flash-lite"
     assert "Project Atlas stores embeddings locally" in call_kwargs["contents"]
     assert "Gemini-Primary-7" in call_kwargs["contents"]
     assert "What is the deployment codename and storage engine?" in call_kwargs["contents"]

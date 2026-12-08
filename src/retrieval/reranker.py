@@ -58,7 +58,10 @@ class CrossEncoderReranker:
         try:
             from sentence_transformers import CrossEncoder
 
-            self._model = CrossEncoder(self.model_name)
+            try:
+                self._model = CrossEncoder(self.model_name, local_files_only=True)
+            except Exception:
+                self._model = CrossEncoder(self.model_name)
         except Exception as exc:
             raise RerankerError(
                 f"Failed to load cross-encoder reranker '{self.model_name}'. "
