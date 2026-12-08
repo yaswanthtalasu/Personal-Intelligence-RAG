@@ -47,6 +47,7 @@ class RAGResponse:
     model: str
     conversation_id: str | None = None
     rewritten_query: str | None = None
+    execution_metadata: dict[str, Any] | None = None
 
 
 def _extract_context_fields(item: Any) -> tuple[str, float, dict[str, Any]]:

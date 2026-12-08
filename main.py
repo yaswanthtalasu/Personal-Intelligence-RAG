@@ -1,4 +1,4 @@
-"""Phase 1-6 entrypoint: ingest documents, retrieve, rewrite follow-ups, and answer with memory."""
+"""Phase 1-7 entrypoint: ingest documents, retrieve, rewrite follow-ups, and run basic/agentic RAG."""
 
 from __future__ import annotations
 
@@ -12,6 +12,12 @@ from typing import Any, Sequence
 
 from llama_index.core.schema import Document
 
+from src.agents import (
+    DEFAULT_RAG_MODE,
+    SUPPORTED_RAG_MODES,
+    AgenticRAGConfig,
+    AgenticRAGService,
+)
 from src.database import DEFAULT_COLLECTION_NAME, DEFAULT_STORAGE_PATH, QdrantVectorStore
 from src.embeddings import LocalOllamaEmbedder
 from src.generation import (
@@ -252,6 +258,17 @@ def _build_retrieval_config(
     )
 
 
+def _resolve_rag_mode(rag_mode: str | None = None) -> str:
+    """Resolve and validate the selected RAG orchestration mode ('basic' or 'agentic')."""
+    selected = (rag_mode or os.getenv("RAG_MODE", DEFAULT_RAG_MODE)).strip().lower()
+    if selected not in SUPPORTED_RAG_MODES:
+        raise ValueError(
+            f"Unsupported RAG mode '{selected}'. "
+            f"Choose from: {', '.join(SUPPORTED_RAG_MODES)}."
+        )
+    return selected
+
+
 def answer_question(
     question: str,
     storage_path: str | Path = DEFAULT_STORAGE_PATH,
@@ -279,8 +296,12 @@ def answer_question(
     enable_query_rewriting: bool | None = None,
     max_memory_messages: int | None = None,
     max_memory_tokens: int | None = None,
+    rag_mode: str | None = None,
+    max_retries: int | None = None,
+    agent_llm_client: Any | None = None,
 ) -> RAGResponse:
-    """Run configurable retrieval and grounded generation, optionally with conversation memory."""
+    """Run configurable retrieval and grounded generation in 'basic' or 'agentic' mode."""
+    selected_mode = _resolve_rag_mode(rag_mode)
     ollama_embedder = embedder or LocalOllamaEmbedder()
     active_generator = generator or create_generator(provider=provider, model_name=model_name)
     config = retrieval_config or _build_retrieval_config(
@@ -306,7 +327,7 @@ def answer_question(
     )
     active_rewriter = query_rewriter or (
         QueryRewriter(enabled=enable_query_rewriting)
-        if conversation_id is not None
+        if (conversation_id is not None or selected_mode == "agentic")
         else None
     )
 
@@ -318,6 +339,22 @@ def answer_question(
             storage_path=storage_path,
             collection_name=collection_name,
         ) as pipeline:
+            if selected_mode == "agentic":
+                agent_service = AgenticRAGService(
+                    pipeline=pipeline,
+                    generator=active_generator,
+                    memory_manager=active_memory,
+                    query_rewriter=active_rewriter,
+                    config=AgenticRAGConfig.from_env(max_retries=max_retries),
+                    fallback_to_ollama=fallback_to_ollama,
+                    llm_client=agent_llm_client,
+                )
+                return agent_service.run(
+                    question=question,
+                    conversation_id=conversation_id,
+                    file_name=file_name,
+                )
+
             return _run_rag_turn(
                 question=question,
                 pipeline=pipeline,
@@ -339,6 +376,17 @@ def _print_response(response: RAGResponse) -> None:
         print(f"\nConversation ID: {response.conversation_id}")
     if response.rewritten_query:
         print(f"Rewritten Query: {response.rewritten_query}")
+    if response.execution_metadata:
+        meta = response.execution_metadata
+        nodes = " -> ".join(meta.get("executed_nodes") or [])
+        print(
+            "Agent Trace: "
+            f"category={meta.get('query_category', 'n/a')} | "
+            f"attempts={meta.get('retrieval_attempts', 0)} | "
+            f"chunks={meta.get('retrieved_chunk_count', 0)} | "
+            f"duration={meta.get('duration_ms', 0.0)}ms"
+            + (f" | nodes=[{nodes}]" if nodes else "")
+        )
     print(f"\nAnswer ({response.model}):\n{response.answer}")
     if response.sources:
         print("\nSources:")
@@ -424,8 +472,11 @@ def run_interactive_chat(
     enable_query_rewriting: bool | None = None,
     max_memory_messages: int | None = None,
     max_memory_tokens: int | None = None,
+    rag_mode: str | None = None,
+    max_retries: int | None = None,
 ) -> None:
     """Start an interactive terminal Q&A loop with persistent conversation memory."""
+    selected_mode = _resolve_rag_mode(rag_mode)
     embedder = LocalOllamaEmbedder()
     generator = create_generator(provider=provider, model_name=model_name)
     config = retrieval_config or _build_retrieval_config(
@@ -461,7 +512,8 @@ def run_interactive_chat(
         active_conv_id = active_conv.id
 
         print(
-            f"Personal Intelligence RAG — Interactive Chat [{generator.model_name} | {config.strategy}] "
+            f"Personal Intelligence RAG — Interactive Chat "
+            f"[{generator.model_name} | {config.strategy} | {selected_mode}] "
             "(type '/help' for session commands, 'exit' or 'quit' to stop)"
         )
         print(f"Conversation ID: {active_conv_id}")
@@ -474,6 +526,18 @@ def run_interactive_chat(
             storage_path=storage_path,
             collection_name=collection_name,
         ) as pipeline:
+            agent_service = (
+                AgenticRAGService(
+                    pipeline=pipeline,
+                    generator=generator,
+                    memory_manager=active_memory,
+                    query_rewriter=active_rewriter,
+                    config=AgenticRAGConfig.from_env(max_retries=max_retries),
+                    fallback_to_ollama=fallback_to_ollama,
+                )
+                if selected_mode == "agentic"
+                else None
+            )
             while True:
                 try:
                     question = input("\nQuestion: ").strip()
@@ -537,16 +601,23 @@ def run_interactive_chat(
                         print(f"Unknown command '{cmd}'. Type '/help' for available commands.")
                     continue
 
-                response = _run_rag_turn(
-                    question=question,
-                    pipeline=pipeline,
-                    generator=generator,
-                    file_name=file_name,
-                    fallback_to_ollama=fallback_to_ollama,
-                    conversation_id=active_conv_id,
-                    memory_manager=active_memory,
-                    query_rewriter=active_rewriter,
-                )
+                if agent_service is not None:
+                    response = agent_service.run(
+                        question=question,
+                        conversation_id=active_conv_id,
+                        file_name=file_name,
+                    )
+                else:
+                    response = _run_rag_turn(
+                        question=question,
+                        pipeline=pipeline,
+                        generator=generator,
+                        file_name=file_name,
+                        fallback_to_ollama=fallback_to_ollama,
+                        conversation_id=active_conv_id,
+                        memory_manager=active_memory,
+                        query_rewriter=active_rewriter,
+                    )
                 _print_response(response)
     finally:
         if owns_memory:
@@ -692,6 +763,23 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable Gemini follow-up query rewriting for this run.",
     )
+    parser.add_argument(
+        "--mode",
+        choices=list(SUPPORTED_RAG_MODES),
+        default=None,
+        help="RAG orchestration mode: 'basic' or 'agentic' (default from RAG_MODE or basic).",
+    )
+    parser.add_argument(
+        "--agentic",
+        action="store_true",
+        help="Shortcut for --mode agentic (LangGraph agentic RAG workflow).",
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=None,
+        help="Maximum retrieval retries in agentic mode (default from AGENT_MAX_RETRIES or 2).",
+    )
     return parser.parse_args()
 
 
@@ -724,6 +812,7 @@ if __name__ == "__main__":
         logger.info("Ingestion complete: %s", summary)
 
     rewrite_override = False if args.no_rewrite else None
+    rag_mode_override = "agentic" if args.agentic else args.mode
 
     if args.query:
         if args.resume:
@@ -752,6 +841,8 @@ if __name__ == "__main__":
             conversation_id=args.resume or args.conversation,
             memory_db_path=args.db_path,
             enable_query_rewriting=rewrite_override,
+            rag_mode=rag_mode_override,
+            max_retries=args.max_retries,
         )
         _print_response(response)
     elif args.chat:
@@ -775,6 +866,8 @@ if __name__ == "__main__":
                 resume_existing=bool(args.resume),
                 memory_db_path=args.db_path,
                 enable_query_rewriting=rewrite_override,
+                rag_mode=rag_mode_override,
+                max_retries=args.max_retries,
             )
         except ConversationNotFoundError as exc:
             print(f"Error: {exc}")

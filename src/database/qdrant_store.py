@@ -113,6 +113,63 @@ class QdrantVectorStore:
         )
         return len(points) > 0
 
+    def is_file_hash_indexed(self, file_hash: str) -> bool:
+        """Return True if any document with the same SHA-256 content hash is indexed."""
+        if not file_hash or not self.collection_exists():
+            return False
+
+        points, _ = self.client.scroll(
+            collection_name=self.collection_name,
+            scroll_filter=Filter(
+                must=[FieldCondition(key="file_hash", match=MatchValue(value=file_hash))]
+            ),
+            limit=1,
+            with_payload=False,
+            with_vectors=False,
+        )
+        return len(points) > 0
+
+    def list_documents(self) -> list[dict[str, Any]]:
+        """Aggregate indexed document metadata and chunk counts from Qdrant."""
+        chunks = self.get_all_chunks()
+        grouped: dict[str, dict[str, Any]] = {}
+
+        for chunk in chunks:
+            metadata = chunk.get("metadata") or {}
+            file_name = str(metadata.get("file_name") or "unknown")
+            file_path = str(metadata.get("file_path") or file_name)
+            entry = grouped.get(file_path)
+            if entry is None:
+                entry = {
+                    "file_name": file_name,
+                    "file_path": file_path,
+                    "file_type": str(metadata.get("file_type") or "unknown"),
+                    "file_hash": str(metadata.get("file_hash") or ""),
+                    "chunk_count": 0,
+                    "pages": set(),
+                }
+                grouped[file_path] = entry
+
+            entry["chunk_count"] += 1
+            page_number = metadata.get("page_number")
+            if page_number is not None:
+                entry["pages"].add(int(page_number))
+
+        documents = []
+        for entry in grouped.values():
+            documents.append(
+                {
+                    "file_name": entry["file_name"],
+                    "file_path": entry["file_path"],
+                    "file_type": entry["file_type"],
+                    "file_hash": entry["file_hash"],
+                    "chunk_count": entry["chunk_count"],
+                    "pages": sorted(entry["pages"]),
+                }
+            )
+        documents.sort(key=lambda d: (d["file_name"].lower(), d["file_path"]))
+        return documents
+
     def delete_document(self, file_path: str) -> None:
         """Delete all stored chunks belonging to a given file_path."""
         if not self.collection_exists():
